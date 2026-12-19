@@ -1,0 +1,143 @@
+name: Build OnePlus 6 Kernel (ReSukiSU + SUSFS)
+
+on:
+  workflow_dispatch:
+
+env:
+  CLANG_VERSION: r596125
+  CLANG_BRANCH: mirror-goog-main-llvm-toolchain-source
+  KERNEL_SRC: https://github.com/EdwinMoq/android_kernel_oneplus_sdm845
+  KERNEL_BRANCH: lineage-24.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - name: 检出工作流仓库（包含 patches/ 补丁）
+      uses: actions/checkout@v4
+
+    - name: 释放磁盘空间
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h
+
+    - name: 环境准备
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y git bc build-essential flex bison libssl-dev libelf-dev python3 zip wget curl ca-certificates
+
+    - name: 缓存 Clang
+      id: cache-clang
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.workspace }}/kernel_workspace/clang-aosp
+        key: clang-${{ env.CLANG_VERSION }}-${{ env.CLANG_BRANCH }}
+
+    - name: 下载 AOSP Clang
+      if: steps.cache-clang.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p "$GITHUB_WORKSPACE/kernel_workspace/clang-aosp"
+        cd "$GITHUB_WORKSPACE/kernel_workspace"
+        wget -q -O clang.tar.gz \
+          "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${CLANG_BRANCH}/clang-${CLANG_VERSION}.tar.gz"
+        tar -C clang-aosp -xf clang.tar.gz
+        clang-aosp/bin/clang --version | head -1
+
+    - name: 检出内核源码
+      run: |
+        cd "$GITHUB_WORKSPACE/kernel_workspace"
+        git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_SRC" android-kernel
+        cd android-kernel
+        git log -1 --oneline
+
+    - name: 接入 ReSukiSU
+      run: |
+        cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+        curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash
+        ls -l drivers/kernelsu
+
+    - name: 应用 SUSFS 补丁
+      run: |
+        cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+        test -f "$GITHUB_WORKSPACE/patches/susfs_patch_to_4.19.patch"
+        test -f "$GITHUB_WORKSPACE/patches/susfs_inline_hook_patches.sh"
+
+        git apply --verbose "$GITHUB_WORKSPACE/patches/susfs_patch_to_4.19.patch"
+        echo "[+] SUSFS 补丁已应用"
+
+        bash "$GITHUB_WORKSPACE/patches/susfs_inline_hook_patches.sh" .
+        echo "[+] inline hook 脚本已执行"
+
+    - name: 移除脏版本标记
+      run: |
+        cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+        sed -i 's/ -dirty//g' scripts/setlocalversion
+
+    - name: 配置内核
+      run: |
+        cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+        export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang-aosp/bin:$PATH"
+        MAKE_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+
+        make O=out $MAKE_ARGS vendor/sdm845-perf_defconfig
+        scripts/kconfig/merge_config.sh -m -O out out/.config arch/arm64/configs/vendor/enchilada.config
+
+        cat >> out/.config <<'EOF'
+        CONFIG_KSU=y
+        CONFIG_KSU_SUSFS=y
+        CONFIG_KSU_SUSFS_SUS_PATH=y
+        CONFIG_KSU_SUSFS_SUS_MOUNT=y
+        CONFIG_KSU_SUSFS_SUS_KSTAT=y
+        CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+        CONFIG_KSU_SUSFS_ENABLE_LOG=y
+        CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+        CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+        CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+        CONFIG_KSU_SUSFS_SUS_MAP=y
+        CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+        EOF
+
+        make O=out $MAKE_ARGS olddefconfig
+
+        grep -q '^CONFIG_KSU=y' out/.config
+        grep -q '^CONFIG_KSU_SUSFS=y' out/.config
+        grep -E '^CONFIG_KSU(_SUSFS)?=|^CONFIG_BUILD_ARM64_(APPENDED_DTB|KERNEL_COMPRESSION_GZIP)|^CONFIG_THREAD_INFO_IN_TASK' out/.config
+
+    - name: 编译内核
+      run: |
+        cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+        export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang-aosp/bin:$PATH"
+        export KBUILD_BUILD_HOST=coolapk
+        export KBUILD_BUILD_USER=$(echo "${{ github.actor }}" | tr 'A-Z' 'a-z')
+        MAKE_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- KCFLAGS=-w"
+        make -j"$(nproc --all)" O=out $MAKE_ARGS
+
+    - name: 打包 AnyKernel3
+      run: |
+        cd "$GITHUB_WORKSPACE/kernel_workspace"
+        git clone --depth=1 https://github.com/osm0sis/AnyKernel3
+        sed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
+        sed -i 's!BLOCK=.*!BLOCK=auto;!g' AnyKernel3/anykernel.sh
+        sed -i 's/IS_SLOT_DEVICE=0;/IS_SLOT_DEVICE=auto;/g' AnyKernel3/anykernel.sh
+
+        for img in \
+          android-kernel/out/arch/arm64/boot/Image.gz-dtb \
+          android-kernel/out/arch/arm64/boot/Image-dtb \
+          android-kernel/out/arch/arm64/boot/Image.gz \
+          android-kernel/out/arch/arm64/boot/Image; do
+          if [ -f "$img" ]; then
+            cp "$img" AnyKernel3/
+            echo "[+] 打包内核镜像: $img"
+            break
+          fi
+        done
+        ls -l AnyKernel3/Image*
+
+        cd AnyKernel3 && zip -r ../OnePlus6-Kernel-SDM845-ReSukiSU-SUSFS.zip ./*
+
+    - name: 上传刷机包
+      uses: actions/upload-artifact@v4
+      with:
+        name: OnePlus6-Kernel-SDM845-ReSukiSU-SUSFS
+        path: kernel_workspace/OnePlus6-Kernel-SDM845-ReSukiSU-SUSFS.zip
+        if-no-files-found: error
